@@ -12,12 +12,12 @@
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4100 4189 4324)
-#endif // _MSC_VER
+#endif
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
-#endif // _MSC_VER
+#endif
 
 #include <backends/imgui_impl_vulkan.h>
 
@@ -59,7 +59,6 @@ VkCommandPool vk_imgui_command_pool;
 VkCommandBuffer vk_imgui_command_buffer;
 
 VkFormat selectDepthFormat(VkPhysicalDevice physical_device) {
-	// Prefer the original format and preserve stencil support in the fallback.
 	const VkFormat candidates[] = {
 		VK_FORMAT_D24_UNORM_S8_UINT,
 		VK_FORMAT_D32_SFLOAT_S8_UINT,
@@ -217,15 +216,23 @@ bool initializeImGUI() {
 	return ImGui_ImplVulkan_Init(&init);
 }
 
-void drawImGUI() {
-	vkResetCommandBuffer(vk_imgui_command_buffer, 0);
+bool drawImGUI() {
+	VkResult result = vkResetCommandBuffer(vk_imgui_command_buffer, 0);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to reset ImGui command buffer (VkResult " << result << ")\n";
+		return false;
+	}
 
 	const VkCommandBufferBeginInfo command_buffer_begin = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 	};
 
-	vkBeginCommandBuffer(vk_imgui_command_buffer, &command_buffer_begin);
+	result = vkBeginCommandBuffer(vk_imgui_command_buffer, &command_buffer_begin);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to begin ImGui command buffer (VkResult " << result << ")\n";
+		return false;
+	}
 
 	const VkRenderPassBeginInfo render_pass_begin = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -240,11 +247,24 @@ void drawImGUI() {
 
 	vkCmdEndRenderPass(vk_imgui_command_buffer);
 
-	vkEndCommandBuffer(vk_imgui_command_buffer);
+	result = vkEndCommandBuffer(vk_imgui_command_buffer);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to end ImGui command buffer (VkResult " << result << ")\n";
+		return false;
+	}
+	return true;
 }
 
 bool rebuildSwapchain(uint32_t width, uint32_t height) {
-	vkQueueWaitIdle(context.graphics_queue);
+	if (width == 0 || height == 0) {
+		return false;
+	}
+	VkResult result = vkQueueWaitIdle(context.graphics_queue);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to wait for graphics queue before swapchain recreation (VkResult "
+				  << result << ")\n";
+		return false;
+	}
 
 	vkb::SwapchainBuilder sb(context.physical_device, context.device, vk_surface,
 	                         context.graphics_queue_index, context.graphics_queue_index);
@@ -257,9 +277,18 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 					   .build();
 	if (!sb_result) {
 		std::cerr << sb_result.error().message() << '\n';
+		return false;
 	}
 
 	auto vkb_swapchain = sb_result.value();
+	auto swapchain_images_result = vkb_swapchain.get_images();
+	auto swapchain_image_views_result = vkb_swapchain.get_image_views();
+	if (!swapchain_images_result || !swapchain_image_views_result) {
+		std::cerr << "Failed to retrieve Vulkan swapchain images or image views\n";
+		return false;
+	}
+	auto swapchain_images = swapchain_images_result.value();
+	auto swapchain_image_views = swapchain_image_views_result.value();
 
 	for (size_t i = 0, n = vk_swapchain_image_views.size(); i < n; ++i) {
 		vkDestroyFramebuffer(context.device, vk_imgui_framebuffers[i], nullptr);
@@ -273,11 +302,9 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 	context.swapchain_format = vkb_swapchain.image_format;
 	context.swapchain_extent = vkb_swapchain.extent;
 
-	auto swapchain_images = vkb_swapchain.get_images().value();
-	auto swapchain_image_views = vkb_swapchain.get_image_views().value();
-
 	vk_swapchain_images = std::move(swapchain_images);
 	vk_swapchain_image_views = std::move(swapchain_image_views);
+	vk_swapchain_current_image = UINT32_MAX;
 
 	vkDestroyImageView(context.device, vk_image_view_depth_buffer, nullptr);
 	vmaDestroyImage(context.allocator, vk_image_depth_buffer, vma_allocation_depth_buffer);
@@ -377,21 +404,65 @@ bool rebuildSwapchain(uint32_t width, uint32_t height) {
 		}
 	}
 
+	if (swapchain_images_count >= 2) {
+		ImGui_ImplVulkan_SetMinImageCount(2);
+	}
+
+	for (VkSemaphore semaphore : vk_semaphores_image_finished) {
+		if (semaphore != VK_NULL_HANDLE) {
+			vkDestroySemaphore(context.device, semaphore, nullptr);
+		}
+	}
+	vk_semaphores_image_finished.assign(swapchain_images_count, VK_NULL_HANDLE);
+	const VkSemaphoreCreateInfo semaphore_info = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+	};
+	for (VkSemaphore& semaphore : vk_semaphores_image_finished) {
+		result = vkCreateSemaphore(context.device, &semaphore_info, nullptr, &semaphore);
+		if (result != VK_SUCCESS) {
+			std::cerr << "Failed to recreate Vulkan presentation semaphore (VkResult "
+					  << result << ")\n";
+			return false;
+		}
+	}
+	if (vk_semaphore_image_available != VK_NULL_HANDLE) {
+		vkDestroySemaphore(context.device, vk_semaphore_image_available, nullptr);
+	}
+	result = vkCreateSemaphore(context.device, &semaphore_info, nullptr,
+							   &vk_semaphore_image_available);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to recreate Vulkan image-available semaphore (VkResult "
+				  << result << ")\n";
+		return false;
+	}
+
 	vk_swapchain_resize_require = false;
 
 	return true;
 }
 
-} // namespace
+}
 
 Context context;
 
 bool initialize(GLFWwindow* const window) {
+	int framebuffer_width = 0;
+	int framebuffer_height = 0;
+	glfwGetFramebufferSize(window, &framebuffer_width, &framebuffer_height);
+	if (framebuffer_width > 0 && framebuffer_height > 0) {
+		vk_swapchain_resize_width = static_cast<uint32_t>(framebuffer_width);
+		vk_swapchain_resize_height = static_cast<uint32_t>(framebuffer_height);
+	}
+
 	vkb::InstanceBuilder ib;
 
 	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
 				 .request_validation_layers()
 				 .build();
+	if (!ibr) {
+		std::cerr << "Failed to create Vulkan instance: " << ibr.error().message() << '\n';
+		return false;
+	}
 
 	auto vkb_instance = ibr.value();
 	vk_instance = vkb_instance.instance;
@@ -477,8 +548,14 @@ bool initialize(GLFWwindow* const window) {
 	vk_swapchain = vkb_swapchain.swapchain;
 	context.swapchain_format = vkb_swapchain.image_format;
 	context.swapchain_extent = vkb_swapchain.extent;
-	vk_swapchain_images = vkb_swapchain.get_images().value();
-	vk_swapchain_image_views = vkb_swapchain.get_image_views().value();
+	auto swapchain_images_result = vkb_swapchain.get_images();
+	auto swapchain_image_views_result = vkb_swapchain.get_image_views();
+	if (!swapchain_images_result || !swapchain_image_views_result) {
+		std::cerr << "Failed to retrieve Vulkan swapchain images or image views\n";
+		return false;
+	}
+	vk_swapchain_images = swapchain_images_result.value();
+	vk_swapchain_image_views = swapchain_image_views_result.value();
 	vk_swapchain_current_image = UINT32_MAX;
 
 	const uint32_t swapchain_images_count = uint32_t(vk_swapchain_images.size());
@@ -720,38 +797,54 @@ void resize(uint32_t width, uint32_t height) {
 }
 
 FrameData prepare() {
-	vkWaitForFences(context.device, 1, &vk_fence_frame_in_flight, VK_TRUE, UINT64_MAX);
+	VkResult result = vkWaitForFences(context.device, 1, &vk_fence_frame_in_flight,
+									 VK_TRUE, UINT64_MAX);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to wait for frame fence (VkResult " << result << ")\n";
+		return {};
+	}
+
+	if (vk_swapchain_resize_require &&
+		!rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height)) {
+		return {};
+	}
 
 retry_acquire:
-	switch (vkAcquireNextImageKHR(context.device, vk_swapchain, UINT64_MAX,
-								  vk_semaphore_image_available, VK_NULL_HANDLE,
-								  &vk_swapchain_current_image)) {
+	switch (result = vkAcquireNextImageKHR(context.device, vk_swapchain, UINT64_MAX,
+										   vk_semaphore_image_available, VK_NULL_HANDLE,
+										   &vk_swapchain_current_image)) {
 	case VK_SUCCESS:
 		break;
 
 	case VK_ERROR_OUT_OF_DATE_KHR:
-		rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
+		vk_swapchain_resize_require = true;
+		if (!rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height)) {
+			return {};
+		}
 		goto retry_acquire;
 
 	case VK_SUBOPTIMAL_KHR:
-		std::cerr << "Swapchain is suboptimal for rendering!\n";
+		vk_swapchain_resize_require = true;
 		break;
 
 	default:
-		std::cerr << "Failed to present Vulkan swapchain image\n";
+		std::cerr << "Failed to acquire Vulkan swapchain image (VkResult "
+				  << result << ")\n";
 		return {};
 	}
-
-	vkResetFences(context.device, 1, &vk_fence_frame_in_flight);
 
 	return {
 		.framebuffer = vk_framebuffers[vk_swapchain_current_image],
 		.command_buffer = vk_command_buffer,
+		.render_pass = context.render_pass,
+		.extent = context.swapchain_extent,
 	};
 }
 
-void submitAndPresent() {
-	drawImGUI();
+bool submitAndPresent() {
+	if (!drawImGUI()) {
+		return false;
+	}
 
 	const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	const VkCommandBuffer command_buffers[] = {
@@ -770,7 +863,16 @@ void submitAndPresent() {
 		.pSignalSemaphores = &vk_semaphores_image_finished[vk_swapchain_current_image],
 	};
 
-	vkQueueSubmit(context.graphics_queue, 1, &submit, vk_fence_frame_in_flight);
+	VkResult result = vkResetFences(context.device, 1, &vk_fence_frame_in_flight);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to reset frame fence (VkResult " << result << ")\n";
+		return false;
+	}
+	result = vkQueueSubmit(context.graphics_queue, 1, &submit, vk_fence_frame_in_flight);
+	if (result != VK_SUCCESS) {
+		std::cerr << "Failed to submit Vulkan frame (VkResult " << result << ")\n";
+		return false;
+	}
 
 	const VkPresentInfoKHR present = {
 		.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -781,14 +883,22 @@ void submitAndPresent() {
 		.pImageIndices = &vk_swapchain_current_image,
 	};
 
-	VkResult result = vkQueuePresentKHR(context.graphics_queue, &present);
-	if (result == VK_ERROR_OUT_OF_DATE_KHR ||
-	    result == VK_SUBOPTIMAL_KHR ||
-	    vk_swapchain_resize_require) {
-		rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
-	} else {
-		std::cerr << "Failed to present Vulkan swapchain image\n";
+	result = vkQueuePresentKHR(context.graphics_queue, &present);
+	if (result == VK_SUCCESS) {
+		if (vk_swapchain_resize_require &&
+			!rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height)) {
+			return false;
+		}
+		return true;
 	}
+
+	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+		vk_swapchain_resize_require = true;
+		return rebuildSwapchain(vk_swapchain_resize_width, vk_swapchain_resize_height);
+	}
+
+	std::cerr << "Failed to present Vulkan swapchain image (VkResult " << result << ")\n";
+	return false;
 }
 
-} // namespace graphics::internal
+}

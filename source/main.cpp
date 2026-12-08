@@ -21,7 +21,7 @@ constexpr char default_window_title[] = "Vulkan Starter App";
 
 GLFWwindow* glfw_window;
 
-} // namespace
+}
 
 int main() {
 	int status = EXIT_SUCCESS;
@@ -83,8 +83,13 @@ int main() {
 		ImGui::Render();
 
 		graphics::internal::FrameData fd = graphics::internal::prepare();
-		application::render(fd);
-		graphics::internal::submitAndPresent();
+		if (fd.command_buffer == VK_NULL_HANDLE) {
+			continue;
+		}
+		if (!application::render(fd) || !graphics::internal::submitAndPresent()) {
+			status = EXIT_FAILURE;
+			break;
+		}
 	}
 
 	application::shutdown();
@@ -99,5 +104,5 @@ err_imgui_init:
 err_null_window:
 	glfwTerminate();
 
-	return 0;
+	return status;
 }
