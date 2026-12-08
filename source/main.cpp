@@ -17,7 +17,13 @@ namespace {
 constexpr int32_t default_window_width = 1280;
 constexpr int32_t default_window_height = 720;
 
-constexpr char default_window_title[] = "Vulkan Starter App";
+#if CGI_LAB4_SHADOWS
+constexpr char default_window_title[] = "CGI Lab 4 - Shadow Mapping";
+#elif CGI_LAB2_LIGHTING_ONLY
+constexpr char default_window_title[] = "CGI Lab 2 - Camera and Lighting";
+#else
+constexpr char default_window_title[] = "CGI Lab 3 - Texture Mapping";
+#endif
 
 GLFWwindow* glfw_window;
 
@@ -73,9 +79,14 @@ int main() {
 	}
 
 	while (!glfwWindowShouldClose(glfw_window)) {
-		const double time = glfwGetTime();
-
 		glfwPollEvents();
+		int width = 0, height = 0;
+		glfwGetFramebufferSize(glfw_window, &width, &height);
+		if (width == 0 || height == 0 || glfwGetWindowAttrib(glfw_window, GLFW_ICONIFIED)) {
+			glfwWaitEventsTimeout(0.05);
+			continue;
+		}
+		const double time = glfwGetTime();
 		ImGui_ImplGlfw_NewFrame();
 
 		ImGui::NewFrame();

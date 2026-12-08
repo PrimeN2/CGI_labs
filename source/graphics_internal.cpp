@@ -1,5 +1,6 @@
 #include "graphics_internal.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <vector>
 
@@ -456,7 +457,13 @@ bool initialize(GLFWwindow* const window) {
 
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	uint32_t application_version = VK_API_VERSION_1_1;
+#if CGI_LAB4_SHADOWS
+	const auto system = vkb::SystemInfo::get_system_info();
+	application_version = system && system.value().instance_api_version >= VK_API_VERSION_1_3
+		? VK_API_VERSION_1_3 : VK_API_VERSION_1_2;
+#endif
+	auto ibr = ib.require_api_version(application_version)
 				 .request_validation_layers()
 				 .build();
 	if (!ibr) {
@@ -472,16 +479,50 @@ bool initialize(GLFWwindow* const window) {
 		const char *message = nullptr;
 		glfwGetError(&message);
 		std::cerr << message << '\n';
+		vkb::destroy_instance(vkb_instance);
 		return false;
 	}
 
+#if CGI_LAB4_SHADOWS
+	const VkPhysicalDeviceVulkan13Features core_features{
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+		.dynamicRendering = VK_TRUE,
+	};
+	const VkPhysicalDeviceDynamicRenderingFeaturesKHR extension_features{
+		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
+		.dynamicRendering = VK_TRUE,
+	};
+	auto select_shadow_device = [&](bool core) {
+		vkb::PhysicalDeviceSelector selector(vkb_instance, vk_surface);
+		selector.require_present().set_minimum_version(1, core ? 3 : 2);
+		if (core) {
+			selector.set_required_features_13(core_features);
+		} else {
+			selector.add_required_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+				.add_required_extension_features(extension_features);
+		}
+		return selector.select();
+	};
+	bool use_core_rendering = vk_api_version >= VK_API_VERSION_1_3;
+	auto pds_result = select_shadow_device(use_core_rendering);
+	if (!pds_result && use_core_rendering) {
+		use_core_rendering = false;
+		pds_result = select_shadow_device(false);
+	}
+#else
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
 	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
 						 .require_present()
 						 .select();
+#endif
 	if (!pds_result) {
+#if CGI_LAB4_SHADOWS
+		std::cerr << "Lab 4 requires dynamicRendering (Vulkan 1.3 or Vulkan 1.2 + VK_KHR_dynamic_rendering): ";
+#endif
 		std::cerr << pds_result.error().message() << '\n';
+		vkDestroySurfaceKHR(vk_instance, vk_surface, nullptr);
+		vkb::destroy_instance(vkb_instance);
 		return false;
 	}
 
@@ -490,6 +531,8 @@ bool initialize(GLFWwindow* const window) {
 	vk_depth_buffer_format = selectDepthFormat(vkb_physical_device.physical_device);
 	if (vk_depth_buffer_format == VK_FORMAT_UNDEFINED) {
 		std::cerr << "No supported depth/stencil attachment format found\n";
+		vkDestroySurfaceKHR(vk_instance, vk_surface, nullptr);
+		vkb::destroy_instance(vkb_instance);
 		return false;
 	}
 
@@ -498,6 +541,8 @@ bool initialize(GLFWwindow* const window) {
 	auto db_result = db.build();
 	if (!db_result) {
 		std::cerr << db_result.error().message() << '\n';
+		vkDestroySurfaceKHR(vk_instance, vk_surface, nullptr);
+		vkb::destroy_instance(vkb_instance);
 		return false;
 	}
 
@@ -506,6 +551,22 @@ bool initialize(GLFWwindow* const window) {
 	context.physical_device = vkb_device.physical_device;
 	context.device = vkb_device.device;
 
+#if CGI_LAB4_SHADOWS
+	context.begin_rendering = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(context.device,
+		use_core_rendering ? "vkCmdBeginRendering" : "vkCmdBeginRenderingKHR"));
+	context.end_rendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(context.device,
+		use_core_rendering ? "vkCmdEndRendering" : "vkCmdEndRenderingKHR"));
+	if (!context.begin_rendering || !context.end_rendering) {
+		std::cerr << "Failed to load Dynamic Rendering commands\n";
+		vkDestroyDevice(context.device, nullptr);
+		vkDestroySurfaceKHR(vk_instance, vk_surface, nullptr);
+		vkb::destroy_instance(vkb_instance);
+		context = {};
+		return false;
+	}
+	std::clog << "Dynamic Rendering: "
+		<< (use_core_rendering ? "Vulkan 1.3 core" : "VK_KHR_dynamic_rendering") << '\n';
+#endif
 	if (auto result = vkb_device.get_queue(vkb::QueueType::graphics); result) {
 		context.graphics_queue = result.value();
 	} else {
@@ -524,7 +585,7 @@ bool initialize(GLFWwindow* const window) {
 		.physicalDevice = context.physical_device,
 		.device = context.device,
 		.instance = vk_instance,
-		.vulkanApiVersion = vk_api_version,
+		.vulkanApiVersion = std::min(vk_api_version, vkb_physical_device.properties.apiVersion),
 	};
 
 	if (vmaCreateAllocator(&allocator, &context.allocator) != VK_SUCCESS) {
@@ -645,12 +706,24 @@ bool initialize(GLFWwindow* const window) {
 		.pDepthStencilAttachment = &render_pass_depth_attachment,
 	};
 
+	const VkSubpassDependency acquire_dependency = {
+		.srcSubpass = VK_SUBPASS_EXTERNAL,
+		.dstSubpass = 0,
+		.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+	};
+
 	const VkRenderPassCreateInfo render_pass = {
 		.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
 		.attachmentCount = sizeof(render_pass_attachments) / sizeof(render_pass_attachments[0]),
 		.pAttachments = render_pass_attachments,
 		.subpassCount = 1,
 		.pSubpasses = &render_pass_subpass,
+		.dependencyCount = 1,
+		.pDependencies = &acquire_dependency,
 	};
 
 	if (vkCreateRenderPass(context.device, &render_pass, nullptr, &context.render_pass) != VK_SUCCESS) {

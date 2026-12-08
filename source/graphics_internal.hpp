@@ -23,6 +23,10 @@ struct Context {
 	VkExtent2D swapchain_extent;
 
 	VkRenderPass render_pass;
+#if CGI_LAB4_SHADOWS
+	PFN_vkCmdBeginRendering begin_rendering;
+	PFN_vkCmdEndRendering end_rendering;
+#endif
 };
 
 struct FrameData {
